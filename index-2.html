@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>สต็อกสินค้ามือถือ</title>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <style>
 :root{
   --bg:#0f1115; --card:#1a1d24; --line:#2a2e37; --text:#e8eaed; --sub:#9aa2ad;
@@ -45,13 +46,14 @@ main{padding:12px 16px 40px;max-width:760px;margin:0 auto}
   <h1>สต็อกสินค้ามือถือ</h1>
   <div class="uploadRow">
     <label class="filebtn" for="file">อัปโหลดไฟล์ใหม่</label>
-    <input type="file" id="file" accept=".xlsx,.xls">
+    <input type="file" id="file" accept=".xlsx,.xls,.pdf,application/pdf">
     <button id="clearBtn" style="background:#555">ล้างข้อมูล</button>
+    <button id="dlBtn" style="background:#2e8b57;display:none">บันทึกผลแปลงเป็น Excel</button>
     <span class="meta" id="updatedMeta">ยังไม่มีข้อมูล</span>
   </div>
 </header>
 <div class="status" id="status">ข้อมูลถูกเก็บไว้ในเบราว์เซอร์นี้เท่านั้น (ไม่แชร์ข้ามเครื่อง/อุปกรณ์)</div>
-<div class="searchRow"><input type="text" id="searchInput" placeholder="ค้นหาชื่อรุ่น..."></div>
+<div class="searchRow"><input type="text" id="searchInput" placeholder="ค้นหาชื่อรุ่น..." value="samsung"></div>
 <div class="brands"><select id="brandSelect" class="brandSelect"></select></div>
 <div class="brands" id="colorsRow"></div>
 <main id="main"><div class="empty">กำลังโหลดข้อมูล…</div></main>
@@ -61,7 +63,7 @@ const STORAGE_KEY = 'phoneStockData';
 let currentData = { items: [], updatedAt: null, fileName: null };
 let activeBrand = 'ทั้งหมด';
 let activeColor = 'ทั้งหมด';
-let searchTerm = '';
+let searchTerm = 'samsung';
 
 const aliases = [
   [/^IPH/i,'Apple'], [/^IPAD/i,'Apple'], [/^SS$/i,'Samsung'], [/^GALAXY/i,'Samsung'],
@@ -172,7 +174,7 @@ function render(){
   let shown = activeColor==='ทั้งหมด' ? byBrand : byBrand.filter(i=> (i.color? i.color.name:'ไม่ระบุ')===activeColor);
   if(searchTerm.trim()){
     const q = searchTerm.trim().toLowerCase();
-    shown = shown.filter(i=> i.desc.toLowerCase().includes(q));
+    shown = shown.filter(i=> i.desc.toLowerCase().includes(q) || String(i.brand).toLowerCase().includes(q));
   }
   const byCat = {};
   shown.forEach(it=>{ (byCat[it.category]=byCat[it.category]||[]).push(it); });
@@ -195,13 +197,84 @@ function mkChip(name, count, isActive, onClick, hex){
   return el;
 }
 
+
+// ---------- PDF → Excel converter ----------
+pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+let lastPdfRows = null, lastPdfName = 'converted';
+
+// อ่านข้อความจาก PDF ทุกหน้า → แถวละบรรทัด (เรียงซ้าย→ขวา) แต่ละช่องคือข้อความหนึ่งก้อน
+async function pdfToRows(buf, onPage){
+  const pdf = await pdfjsLib.getDocument({data: buf}).promise;
+  const out = [];
+  for(let p=1; p<=pdf.numPages; p++){
+    const page = await pdf.getPage(p);
+    const tc = await page.getTextContent();
+    const its = tc.items.filter(i=>i.str && i.str.trim()).map(i=>({
+      s:i.str, x:i.transform[4], y:i.transform[5], fs:Math.abs(i.transform[3])||i.height||10, w:i.width }));
+    its.sort((a,b)=> b.y-a.y || a.x-b.x);
+    const rows = [];
+    for(const it of its){
+      const r = rows[rows.length-1];
+      if(r && Math.abs(r.y-it.y) < Math.max(2, it.fs*0.4)) r.items.push(it);
+      else rows.push({y:it.y, items:[it]});
+    }
+    for(const r of rows){
+      r.items.sort((a,b)=>a.x-b.x);
+      const cells = []; let c = null;
+      for(const it of r.items){
+        if(c){
+          const gap = it.x - c.end;
+          if(gap < it.fs*0.7){ c.s += (gap > it.fs*0.15 && !/\s$/.test(c.s) ? ' ' : '') + it.s; c.end = it.x + it.w; continue; }
+        }
+        c = {s:it.s, end:it.x+it.w}; cells.push(c);
+      }
+      out.push(cells.map(c=>c.s.trim()).filter(Boolean));
+    }
+    if(onPage) onPage(p, pdf.numPages);
+  }
+  return out;
+}
+
+// แปลงแถวจาก PDF ให้อยู่ในรูปแบบเดียวกับไฟล์ Excel ที่ parseWorkbook() ใช้อยู่ (คอลัมน์ A–E)
+function rowsToWorkbook(rows){
+  const isNum = s => /^-?[\d,]+(\.\d+)?$/.test(s);
+  const aoa = [];
+  for(const c of rows){
+    const last = c[c.length-1];
+    if(c.length >= 4 && isNum(last) && !isNum(c[0]))
+      aoa.push([c[0], c[1], c.slice(2,-1).join(' '), null, Number(last.replace(/,/g,''))]);   // รายการสินค้า
+    else if(c.length >= 2 && /^\d+$/.test(c[0]) && !isNum(last))
+      aoa.push([Number(c[0]), null, c.slice(1).join(' '), null, null]);                        // หัวหมวดหมู่
+  }
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(aoa), 'Sheet1');
+  return wb;
+}
+
+document.getElementById('dlBtn').addEventListener('click', ()=>{
+  if(!lastPdfRows) return;
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(lastPdfRows), 'PDF');
+  XLSX.writeFile(wb, lastPdfName.replace(/\.pdf$/i,'') + '.xlsx');
+});
+
 document.getElementById('file').addEventListener('change', async (e)=>{
   const f = e.target.files[0];
   if(!f) return;
   setStatus('กำลังอ่านไฟล์…');
   try{
     const buf = await f.arrayBuffer();
-    const wb = XLSX.read(buf, {type:'array'});
+    const isPdf = /\.pdf$/i.test(f.name) || f.type === 'application/pdf';
+    let wb;
+    if(isPdf){
+      const rows = await pdfToRows(buf, (p,n)=>setStatus('กำลังแปลง PDF หน้า '+p+'/'+n+'…'));
+      lastPdfRows = rows; lastPdfName = f.name;
+      document.getElementById('dlBtn').style.display = rows.length ? '' : 'none';
+      if(!rows.length){ setStatus('PDF นี้ไม่มีข้อความที่อ่านได้ (อาจเป็นภาพสแกน)'); return; }
+      wb = rowsToWorkbook(rows);
+    } else {
+      wb = XLSX.read(buf, {type:'array'});
+    }
     const items = parseWorkbook(wb);
     if(!items.length){ setStatus('อ่านไฟล์ไม่พบข้อมูลสินค้า ตรวจรูปแบบไฟล์อีกครั้ง'); return; }
     saveToStorage({ items, updatedAt: new Date().toISOString(), fileName: f.name });
